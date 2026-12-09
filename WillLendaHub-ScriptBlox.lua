@@ -429,6 +429,8 @@ NoclipToggle:Callback(function(state)
     end
 end)
 -------------------------------------------------------------------------------
+Tab2:AddSection({"Proteções"})
+
 -- Toggle para Anti-Sit
 local antiSitConnection = nil
 local antiSitEnabled = false
@@ -485,6 +487,166 @@ Tab2:AddToggle({
                 if humanoid then
                     humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
                 end
+            end
+        end
+    end
+})
+
+-------------------------------------------------------------------------------
+-- Proteções extras: Anti-Fling, Anti-Ragdoll e Anti-Void
+local protecaoPlayers = game:GetService("Players")
+local protecaoRunService = game:GetService("RunService")
+local protecaoLocalPlayer = protecaoPlayers.LocalPlayer
+
+-- Anti-Fling: outros jogadores não colidem com você + corta velocidade absurda
+local antiFlingEnabled = false
+local antiFlingConnections = {}
+local antiFlingOriginalCollide = {}
+
+local function antiFlingApplyToCharacter(character)
+    if not character then return end
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if antiFlingOriginalCollide[part] == nil then
+                antiFlingOriginalCollide[part] = part.CanCollide
+            end
+            part.CanCollide = false
+        end
+    end
+end
+
+local function antiFlingWatchPlayer(player)
+    if player == protecaoLocalPlayer then return end
+    if player.Character then
+        antiFlingApplyToCharacter(player.Character)
+    end
+    table.insert(antiFlingConnections, player.CharacterAdded:Connect(function(character)
+        task.wait(0.5)
+        if antiFlingEnabled then
+            antiFlingApplyToCharacter(character)
+        end
+    end))
+end
+
+Tab2:AddToggle({
+    Name = "Anti-Fling",
+    Description = "Impede outros jogadores de te arremessar",
+    Default = false,
+    Callback = function(state)
+        antiFlingEnabled = state
+        if state then
+            for _, player in ipairs(protecaoPlayers:GetPlayers()) do
+                antiFlingWatchPlayer(player)
+            end
+            table.insert(antiFlingConnections, protecaoPlayers.PlayerAdded:Connect(antiFlingWatchPlayer))
+            table.insert(antiFlingConnections, protecaoRunService.Stepped:Connect(function()
+                local character = protecaoLocalPlayer.Character
+                local hrp = character and character:FindFirstChild("HumanoidRootPart")
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                if not hrp or (humanoid and humanoid.SeatPart) then return end
+                local velocity = hrp.AssemblyLinearVelocity
+                local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+                if horizontal.Magnitude > 130 then
+                    local clamped = horizontal.Unit * 60
+                    hrp.AssemblyLinearVelocity = Vector3.new(clamped.X, math.clamp(velocity.Y, -120, 80), clamped.Z)
+                end
+                if hrp.AssemblyAngularVelocity.Magnitude > 25 then
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end
+            end))
+        else
+            for _, connection in ipairs(antiFlingConnections) do
+                connection:Disconnect()
+            end
+            antiFlingConnections = {}
+            for part, canCollide in pairs(antiFlingOriginalCollide) do
+                if part.Parent then
+                    part.CanCollide = canCollide
+                end
+            end
+            antiFlingOriginalCollide = {}
+        end
+    end
+})
+
+-- Anti-Ragdoll: impede cair/deitar forçado
+local antiRagdollEnabled = false
+local antiRagdollConnection = nil
+local antiRagdollCharConnection = nil
+
+local function applyAntiRagdoll(character)
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return end
+    humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+    humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+    if antiRagdollConnection then
+        antiRagdollConnection:Disconnect()
+    end
+    antiRagdollConnection = humanoid.StateChanged:Connect(function(_, newState)
+        if antiRagdollEnabled and (newState == Enum.HumanoidStateType.Ragdoll or newState == Enum.HumanoidStateType.FallingDown) then
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end
+    end)
+end
+
+Tab2:AddToggle({
+    Name = "Anti-Ragdoll",
+    Description = "Impede seu personagem de cair no chão",
+    Default = false,
+    Callback = function(state)
+        antiRagdollEnabled = state
+        if state then
+            applyAntiRagdoll(protecaoLocalPlayer.Character)
+            antiRagdollCharConnection = protecaoLocalPlayer.CharacterAdded:Connect(function(character)
+                task.wait(0.5)
+                if antiRagdollEnabled then
+                    applyAntiRagdoll(character)
+                end
+            end)
+        else
+            if antiRagdollConnection then antiRagdollConnection:Disconnect() antiRagdollConnection = nil end
+            if antiRagdollCharConnection then antiRagdollCharConnection:Disconnect() antiRagdollCharConnection = nil end
+            local character = protecaoLocalPlayer.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
+                humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+            end
+        end
+    end
+})
+
+-- Anti-Void: se cair do mapa, volta pro último lugar seguro
+local antiVoidEnabled = false
+local antiVoidConnection = nil
+local antiVoidSafeCFrame = nil
+local antiVoidLastSave = 0
+
+Tab2:AddToggle({
+    Name = "Anti-Void",
+    Description = "Se cair do mapa, volta pro lugar seguro",
+    Default = false,
+    Callback = function(state)
+        antiVoidEnabled = state
+        if state then
+            antiVoidConnection = protecaoRunService.Heartbeat:Connect(function()
+                local character = protecaoLocalPlayer.Character
+                local hrp = character and character:FindFirstChild("HumanoidRootPart")
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                if not hrp or not humanoid or humanoid.Health <= 0 then return end
+                if hrp.Position.Y > -20 and humanoid.FloorMaterial ~= Enum.Material.Air and tick() - antiVoidLastSave > 1 then
+                    antiVoidSafeCFrame = hrp.CFrame
+                    antiVoidLastSave = tick()
+                elseif hrp.Position.Y < -60 then
+                    hrp.CFrame = antiVoidSafeCFrame or CFrame.new(0, 50, 0)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end
+            end)
+        else
+            if antiVoidConnection then
+                antiVoidConnection:Disconnect()
+                antiVoidConnection = nil
             end
         end
     end
@@ -1877,6 +2039,40 @@ end)
 local loopAtivo = false
 local InputID = ""
 
+-- Player local de audio (Music All + Music): nao destroi o som depois de 3s
+local soundService = game:GetService("SoundService")
+local currentLocalSound = nil
+
+local function stopLocalSound()
+    if currentLocalSound then
+        pcall(function()
+            currentLocalSound:Stop()
+            currentLocalSound:Destroy()
+        end)
+        currentLocalSound = nil
+    end
+end
+
+local function playLocalSound(soundId, volume, pitch, looped)
+    if not soundId or tostring(soundId) == "" then return end
+    stopLocalSound()
+    local sound = Instance.new("Sound")
+    sound.Name = "WillLendaHubMusic"
+    sound.SoundId = "rbxassetid://" .. tostring(soundId)
+    sound.Volume = volume or 1.5
+    sound.Pitch = pitch or 1
+    sound.Looped = looped or false
+    sound.Parent = soundService
+    currentLocalSound = sound
+    sound.Ended:Connect(function()
+        if currentLocalSound == sound then
+            currentLocalSound = nil
+        end
+        sound:Destroy()
+    end)
+    sound:Play()
+end
+
 Tab7:AddTextBox({
     Name = "Insira o ID Audio All",
     Description = "Digite o ID do som que deseja tocar",
@@ -1904,13 +2100,17 @@ Tab7:AddButton({
     Callback = function()
         if InputID then
             fireServer("1Gu1nSound1s", {Workspace, InputID, 1})
-            local globalSound = Instance.new("Sound", Workspace)
-            globalSound.SoundId = "rbxassetid://" .. InputID
-            globalSound.Looped = false
-            globalSound:Play()
-            task.wait(3)
-            globalSound:Destroy()
+            playLocalSound(InputID, 1.5, 1, false)
         end
+    end
+})
+
+Tab7:AddButton({
+    Name = "Parar Som",
+    Description = "Para a musica/som tocando",
+    Callback = function()
+        loopAtivo = false
+        stopLocalSound()
     end
 })
 
@@ -1920,23 +2120,11 @@ Tab7:AddToggle({
     Default = false,
     Callback = function(state)
         loopAtivo = state
-        if loopAtivo then
-            spawn(function()
-                while loopAtivo do
-                    if InputID then
-                        fireServer("1Gu1nSound1s", {Workspace, InputID, 1})
-                        local globalSound = Instance.new("Sound", Workspace)
-                        globalSound.SoundId = "rbxassetid://" .. InputID
-                        globalSound.Looped = false
-                        globalSound:Play()
-                        task.spawn(function()
-                            task.wait(3)
-                            globalSound:Destroy()
-                        end)
-                    end
-                    task.wait(1)
-                end
-            end)
+        if loopAtivo and InputID then
+            fireServer("1Gu1nSound1s", {Workspace, InputID, 1})
+            playLocalSound(InputID, 1.5, 1, true)
+        elseif not loopAtivo then
+            stopLocalSound()
         end
     end
 })
@@ -1960,17 +2148,7 @@ local function createSoundDropdown(title, musicOptions, defaultOption)
 
     local function playSound(soundId, volume, pitch)
         fireServer("1Gu1nSound1s", {Workspace, soundId, volume})
-        local globalSound = Instance.new("Sound")
-        globalSound.Parent = Workspace
-        globalSound.SoundId = "rbxassetid://" .. soundId
-        globalSound.Volume = volume
-        globalSound.Pitch = pitch
-        globalSound.Looped = false
-        globalSound:Play()
-        task.spawn(function()
-            task.wait(3)
-            globalSound:Destroy()
-        end)
+        playLocalSound(soundId, math.max(volume or 1, 1.5), pitch, false)
     end
 
     Tab7:AddDropdown({
@@ -2005,15 +2183,11 @@ local function createSoundDropdown(title, musicOptions, defaultOption)
         Default = false,
         Callback = function(state)
             dropdownLoopActive = state
-            if state then
-                task.spawn(function()
-                    while dropdownLoopActive do
-                        if selectedSoundID then
-                            playSound(selectedSoundID, currentVolume, currentPitch)
-                        end
-                        task.wait(1)
-                    end
-                end)
+            if state and selectedSoundID then
+                fireServer("1Gu1nSound1s", {Workspace, selectedSoundID, currentVolume})
+                playLocalSound(selectedSoundID, 1.5, currentPitch, true)
+            elseif not state then
+                stopLocalSound()
             end
         end
     })
@@ -2263,34 +2437,48 @@ createSoundDropdown("Selecione um terror ou efeito", {
 
 local function tocarMusica(id)
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local RE = ReplicatedStorage:FindFirstChild("RE")
+    local function fireRemote(eventName, args)
+        local event = RE and RE:FindFirstChild(eventName)
+        if event then
+            pcall(function()
+                event:FireServer(unpack(args))
+            end)
+        end
+    end
+    if id == "" then
+        stopLocalSound()
+    else
+        playLocalSound(id, 1.5, 1, false)
+    end
     
     -- Rádio (ToolMusicText)
     local argsRadio = {
         [1] = "ToolMusicText",
         [2] = id
     }
-    ReplicatedStorage:WaitForChild("RE"):WaitForChild("PlayerToolEvent"):FireServer(unpack(argsRadio))
+    fireRemote("PlayerToolEvent", argsRadio)
     
     -- Casa (PickHouseMusicText)
     local argsCasa = {
         [1] = "PickHouseMusicText",
         [2] = id
     }
-    ReplicatedStorage:WaitForChild("RE"):WaitForChild("1Player1sHous1e"):FireServer(unpack(argsCasa))
+    fireRemote("1Player1sHous1e", argsCasa)
 
     -- Carro (PickingCarMusicText)
     local argsCarro = {
         [1] = "PickingCarMusicText",
         [2] = id
     }
-    ReplicatedStorage:WaitForChild("RE"):WaitForChild("1Player1sCa1r"):FireServer(unpack(argsCarro))
+    fireRemote("1Player1sCa1r", argsCarro)
 
     -- Scooter (PickingScooterMusicText)
     local argsScooter = {
         [1] = "PickingScooterMusicText",
         [2] = id
     }
-    ReplicatedStorage:WaitForChild("RE"):WaitForChild("1NoMoto1rVehicle1s"):FireServer(unpack(argsScooter))
+    fireRemote("1NoMoto1rVehicle1s", argsScooter)
 end
 
 local function isValidMusicId(value)
